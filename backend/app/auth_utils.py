@@ -1,15 +1,17 @@
 from datetime import datetime, timedelta, timezone
 import os
+from types import SimpleNamespace
+from typing import Any, Optional
 
+from bson import ObjectId
+from bson.errors import InvalidId
 from dotenv import load_dotenv
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import jwt
 from passlib.context import CryptContext
-from sqlalchemy.orm import Session
 
-from app.database.connection import get_db
-from app.database.models import User
+from app.database.mongo import users_collection
 
 load_dotenv()
 
@@ -48,10 +50,35 @@ def decode_access_token(token: str) -> dict:
     return jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
 
 
+def _user_filter(user_id: Any) -> dict:
+    if isinstance(user_id, ObjectId):
+        return {"_id": user_id}
+    user_str = str(user_id)
+    try:
+        return {"$or": [{"_id": ObjectId(user_str)}, {"id": user_str}]}
+    except InvalidId:
+        return {"$or": [{"_id": user_str}, {"id": user_str}]}
+
+
+def _to_user_namespace(doc: dict) -> SimpleNamespace:
+    raw_id = doc.get("_id", doc.get("id"))
+    user_id_str = str(raw_id) if raw_id is not None else ""
+    return SimpleNamespace(
+        id=user_id_str,
+        _id=raw_id,
+        email=doc.get("email", ""),
+        full_name=doc.get("full_name", ""),
+        is_admin=bool(doc.get("is_admin", False)),
+        has_premium=bool(doc.get("has_premium", False)),
+        premium_expires_at=doc.get("premium_expires_at"),
+        free_trials_used=int(doc.get("free_trials_used", 0)),
+        raw=doc,
+    )
+
+
 def get_current_user(
     credentials: HTTPAuthorizationCredentials = Depends(security_scheme),
-    db: Session = Depends(get_db),
-) -> User:
+) -> SimpleNamespace:
     try:
         payload = decode_access_token(credentials.credentials)
         user_id = payload.get("user_id")
@@ -60,33 +87,51 @@ def get_current_user(
     except Exception:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired token")
 
-    user = db.query(User).filter(User.id == user_id).first()
-    if user is None:
+    doc = users_collection().find_one(_user_filter(user_id))
+    if doc is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found")
-    return user
+    return _to_user_namespace(doc)
 
 
-def get_current_admin_user(current_user: User = Depends(get_current_user)) -> User:
-    if not current_user.is_admin:
+def get_current_admin_user(current_user: SimpleNamespace = Depends(get_current_user)) -> SimpleNamespace:
+    if not getattr(current_user, "is_admin", False):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin access required")
     return current_user
 
 
-def check_and_consume_trial(current_user: User, db: Session) -> None:
-    if current_user.has_premium:
-        if current_user.premium_expires_at and current_user.premium_expires_at < utc_now_naive():
-            current_user.has_premium = False
-            current_user.premium_expires_at = None
-            db.commit()
+def check_and_consume_trial(current_user: Any, db: Optional[Any] = None) -> None:
+    users = users_collection()
+    user_id = getattr(current_user, "id", None) or (
+        current_user.get("id") if isinstance(current_user, dict) else None
+    )
+    if not user_id:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found")
+
+    doc = users.find_one(_user_filter(user_id))
+    if doc is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found")
+
+    has_premium = bool(doc.get("has_premium", False))
+    premium_expires_at = doc.get("premium_expires_at")
+    now = utc_now_naive()
+
+    if has_premium:
+        if isinstance(premium_expires_at, datetime) and premium_expires_at < now:
+            users.update_one(
+                {"_id": doc["_id"]},
+                {"$set": {"has_premium": False, "premium_expires_at": None}},
+            )
         else:
             return
 
-    if current_user.free_trials_used >= FREE_TRIAL_LIMIT:
+    trials_used = int(doc.get("free_trials_used", 0))
+    if trials_used >= FREE_TRIAL_LIMIT:
         raise HTTPException(
             status_code=status.HTTP_402_PAYMENT_REQUIRED,
             detail="Free trial limit reached. Please upgrade to continue.",
         )
 
-    current_user.free_trials_used += 1
-    db.add(current_user)
-    db.commit()
+    users.update_one(
+        {"_id": doc["_id"]},
+        {"$inc": {"free_trials_used": 1}},
+    )
